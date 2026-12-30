@@ -28,6 +28,26 @@ public partial class GDSync : Node
 	/// </summary>
 	public static event Action Disconnected;
 	/// <summary>
+	/// Emitted when the server rejected a custom statistic. See <see cref="STATISTIC_ERROR"/>.
+	/// </summary>
+	public static event Action<string, int> StatisticRejected;
+	/// <summary>
+	/// Emitted when the local player joined or created a party.
+	/// </summary>
+	public static event Action<string> PartyJoined;
+	/// <summary>
+	/// Emitted when joining or creating a party failed. See <see cref="PARTY_ERROR"/>.
+	/// </summary>
+	public static event Action<string, int> PartyJoinFailed;
+	/// <summary>
+	/// Emitted whenever the party changes: members, leader, data or settings.
+	/// </summary>
+	public static event Action<Dictionary> PartyUpdated;
+	/// <summary>
+	/// Emitted when the local player is no longer in a party. See <see cref="PARTY_LEAVE_REASON"/>.
+	/// </summary>
+	public static event Action<int> PartyLeft;
+	/// <summary>
 	/// Emitted when the Client ID changes. This happens when using <see cref="StartMultiplayer"/> and might happen
 	/// when using <see cref="JoinLobby"/>. This will NEVER happen while inside a lobby, so don't worry when
 	/// using methods such as <see cref="SetGDSyncOwner"/>, <see cref="CallFuncOn"/>, etc.
@@ -192,6 +212,36 @@ public partial class GDSync : Node
 	/// Emitted after logging out of a GD-Sync account.
 	/// </summary>
 	public static event Action AccountLoggedOut;
+	/// <summary>
+	/// Emitted when the same account logs in from another device or session while this
+	/// session is logged in. Can be turned off in the dashboard settings.
+	/// </summary>
+	public static event Action AccountLoggedInElsewhere;
+	/// <summary>
+	/// Emitted when a friend sends the logged-in account a friend request.
+	/// </summary>
+	/// <param name="fromUsername">The username of the player that sent the request.</param>
+	public static event Action<string> AccountFriendRequestReceived;
+	/// <summary>
+	/// Emitted when a player accepts the friend request of the logged-in account.
+	/// </summary>
+	/// <param name="fromUsername">The username of the new friend.</param>
+	public static event Action<string> AccountFriendRequestAccepted;
+	/// <summary>
+	/// Emitted when a friend invites the logged-in account to their lobby while it is online.
+	/// Invitations received while offline can be retrieved using <see cref="GetLobbyInvitations"/>.
+	/// </summary>
+	/// <param name="fromUsername">The username of the friend that sent the invitation.</param>
+	/// <param name="lobbyName">The name of the lobby.</param>
+	/// <param name="password">The password of the lobby, empty if it has none.</param>
+	public static event Action<string, string, string> AccountLobbyInviteReceived;
+	/// <summary>
+	/// Emitted when a friend invites the logged-in account to their party while it is online.
+	/// Invitations received while offline can be retrieved using <see cref="GetPartyInvitations"/>.
+	/// </summary>
+	/// <param name="fromUsername">The username of the friend that sent the invitation.</param>
+	/// <param name="partyCode">The code of the party.</param>
+	public static event Action<string, string> AccountPartyInviteReceived;
 
 	public override void _Ready()
 	{
@@ -232,8 +282,18 @@ public partial class GDSync : Node
 		GDSYNC.Connect("change_scene_success", Callable.From((string scenePath) => ChangeSceneSuccess?.Invoke(scenePath)));
 		GDSYNC.Connect("change_scene_failed", Callable.From((string scenePath) => ChangeSceneFailed?.Invoke(scenePath)));
 		GDSYNC.Connect("steam_join_request", Callable.From((string lobbyName, bool hasPassword) => SteamJoinRequest?.Invoke(lobbyName, hasPassword)));
+		GDSYNC.Connect("statistic_rejected", Callable.From((string statistic, int error) => StatisticRejected?.Invoke(statistic, error)));
+		GDSYNC.Connect("party_joined", Callable.From((string code) => PartyJoined?.Invoke(code)));
+		GDSYNC.Connect("party_join_failed", Callable.From((string code, int error) => PartyJoinFailed?.Invoke(code, error)));
+		GDSYNC.Connect("party_updated", Callable.From((Dictionary party) => PartyUpdated?.Invoke(party)));
+		GDSYNC.Connect("party_left", Callable.From((int reason) => PartyLeft?.Invoke(reason)));
 		GDSYNC.Connect("account_logged_in", Callable.From((string username) => AccountLoggedIn?.Invoke(username)));
 		GDSYNC.Connect("account_logged_out", Callable.From(() => AccountLoggedOut?.Invoke()));
+		GDSYNC.Connect("account_logged_in_elsewhere", Callable.From(() => AccountLoggedInElsewhere?.Invoke()));
+		GDSYNC.Connect("account_friend_request_received", Callable.From((string fromUsername) => AccountFriendRequestReceived?.Invoke(fromUsername)));
+		GDSYNC.Connect("account_friend_request_accepted", Callable.From((string fromUsername) => AccountFriendRequestAccepted?.Invoke(fromUsername)));
+		GDSYNC.Connect("account_lobby_invite_received", Callable.From((string fromUsername, string lobbyName, string password) => AccountLobbyInviteReceived?.Invoke(fromUsername, lobbyName, password)));
+		GDSYNC.Connect("account_party_invite_received", Callable.From((string fromUsername, string partyCode) => AccountPartyInviteReceived?.Invoke(fromUsername, partyCode)));
 	}
 
 
@@ -939,6 +999,19 @@ public partial class GDSync : Node
 		return (Dictionary)result[0];
 	}
 
+	/// <summary>
+	/// Creates a GD-Sync account from the player's Steam identity, without an email or password, and logs in.
+	/// The account can only log in through <see cref="SteamLogin"/>.
+	/// Returns a dictionary with "Code" (<see cref="ACCOUNT_CREATE_WITH_STEAM_RESPONSE_CODE"/>) and, on success, "Username".
+	/// </summary>
+	/// <param name="username">The username for the new account. Uses the Steam persona name if empty.</param>
+	/// <param name="validTime">How long the login session stays valid, in seconds.</param>
+	public static async Task<Dictionary> AccountCreateWithSteam(string username = "", float validTime = 86400)
+	{
+		var result = await CallAwaited("account_create_with_steam", new Array { username, validTime });
+		return (Dictionary)result[0];
+	}
+
 	#endregion
 
 
@@ -1022,12 +1095,14 @@ public partial class GDSync : Node
 	#region Lobby Functions
 
 	/// <summary>
-	/// Attempts to retrieve all publicly visible lobbies from the server.
-	/// Will emit the signal <see cref="LobbiesReceived"/> once the server has collected all lobbies.
+	/// Attempts to retrieve publicly visible lobbies from the server.
+	/// Will emit the signal <see cref="LobbiesReceived"/> once the server has collected the lobbies.
 	/// </summary>
-	public static void GetPublicLobbies()
+	/// <param name="tags">Optional. A lobby is included only if it has every listed tag with the same value. An empty dictionary returns every public lobby.</param>
+	public static void GetPublicLobbies(Godot.Collections.Dictionary tags = null)
 	{
-		GDSYNC.Call("get_public_lobbies");
+		if (tags == null) tags = new Godot.Collections.Dictionary();
+		GDSYNC.Call("get_public_lobbies", tags);
 	}
 
 	/// <summary>
@@ -1140,6 +1215,17 @@ public partial class GDSync : Node
 	public static void KickLobbyClient(int clientId, string reason = "")
 	{
 		GDSYNC.Call("lobby_kick_client", clientId, reason);
+	}
+
+	/// <summary>
+	/// Removes a client from the current lobby and refuses later joins for as long as this lobby exists.
+	/// Only works for the host. The ban ends when the lobby is closed.
+	/// </summary>
+	/// <param name="clientId">The ID of the client you want to ban.</param>
+	/// <param name="reason">An optional reason sent to the banned client.</param>
+	public static void BanLobbyClient(int clientId, string reason = "")
+	{
+		GDSYNC.Call("lobby_ban_client", clientId, reason);
 	}
 
 	/// <summary>
@@ -1378,6 +1464,169 @@ public partial class GDSync : Node
 	}
 	#endregion
 
+
+	// Parties ---------------------------------------------------------------------
+	// *****************************************************************************
+	// -----------------------------------------------------------------------------
+	#region Party Functions
+
+	/// <summary>
+	/// Creates a party and makes the local player its leader. Emits <see cref="PartyJoined"/> with the
+	/// party code on success or <see cref="PartyJoinFailed"/> on failure.
+	/// <para>While in a party, CreateLobby, JoinLobby, StartMatchmaking and CancelMatchmaking act on the
+	/// whole party when the leader calls them, and every member receives the usual lobby and
+	/// matchmaking events. Members that call them get a NOT_PARTY_LEADER error instead.</para>
+	/// </summary>
+	/// <param name="maxSize">The maximum amount of members. At least 2 and within your plan's player limit.</param>
+	/// <param name="open">If true anyone with the code can join, otherwise only invited usernames.</param>
+	/// <param name="data">Optional data shared with all members.</param>
+	public static void PartyCreate(int maxSize, bool open = true, Dictionary data = null)
+	{
+		GDSYNC.Call("party_create", maxSize, open, data ?? new Dictionary());
+	}
+
+	/// <summary>
+	/// Joins a party by its code. The plugin switches server automatically when the party lives elsewhere.
+	/// </summary>
+	public static void PartyJoin(string code)
+	{
+		GDSYNC.Call("party_join", code);
+	}
+
+	/// <summary>
+	/// Leaves the current party.
+	/// </summary>
+	public static void PartyLeave()
+	{
+		GDSYNC.Call("party_leave");
+	}
+
+	/// <summary>
+	/// Removes a member from the party. Only works for the party leader.
+	/// </summary>
+	public static void PartyKick(int clientId)
+	{
+		GDSYNC.Call("party_kick", clientId);
+	}
+
+	/// <summary>
+	/// Hands leadership to another member. Only works for the party leader.
+	/// </summary>
+	public static void PartySetLeader(int clientId)
+	{
+		GDSYNC.Call("party_set_leader", clientId);
+	}
+
+	/// <summary>
+	/// Invites a player to the party. The username is allowed into the party even when it is closed,
+	/// and when logged in the friend receives <see cref="AccountPartyInviteReceived"/>.
+	/// </summary>
+	public static void PartyInvite(string username)
+	{
+		GDSYNC.Call("party_invite", username);
+	}
+
+	/// <summary>
+	/// Opens or closes the party for players that have the code. Only works for the party leader.
+	/// </summary>
+	public static void PartySetOpen(bool open)
+	{
+		GDSYNC.Call("party_set_open", open);
+	}
+
+	/// <summary>
+	/// Sets a shared party value. Only works for the party leader.
+	/// </summary>
+	public static void PartySetData(string key, Variant value)
+	{
+		GDSYNC.Call("party_set_data", key, value);
+	}
+
+	/// <summary>
+	/// Returns a shared party value.
+	/// </summary>
+	public static Variant PartyGetData(string key, Variant defaultValue = default)
+	{
+		return GDSYNC.Call("party_get_data", key, defaultValue);
+	}
+
+	/// <summary>
+	/// Returns true if the local player is in a party.
+	/// </summary>
+	public static bool PartyIsActive()
+	{
+		return (bool)GDSYNC.Call("party_is_active");
+	}
+
+	/// <summary>
+	/// Returns true if the local player leads the current party.
+	/// </summary>
+	public static bool PartyIsLeader()
+	{
+		return (bool)GDSYNC.Call("party_is_leader");
+	}
+
+	/// <summary>
+	/// Returns the code of the current party, or an empty string.
+	/// </summary>
+	public static string PartyGetCode()
+	{
+		return (string)GDSYNC.Call("party_get_code");
+	}
+
+	/// <summary>
+	/// Returns the client ID of the party leader, or -1.
+	/// </summary>
+	public static int PartyGetLeader()
+	{
+		return (int)GDSYNC.Call("party_get_leader");
+	}
+
+	/// <summary>
+	/// Returns the client IDs of every party member, including the local player.
+	/// </summary>
+	public static Array PartyGetMembers()
+	{
+		return (Array)GDSYNC.Call("party_get_members");
+	}
+
+	/// <summary>
+	/// Returns the full party state: Code, Leader, Members, MaxSize, Open and Data.
+	/// </summary>
+	public static Dictionary PartyGet()
+	{
+		return (Dictionary)GDSYNC.Call("party_get");
+	}
+
+	#endregion
+
+
+	// Statistics ------------------------------------------------------------------
+	// *****************************************************************************
+	// -----------------------------------------------------------------------------
+	#region Statistics Functions
+
+	/// <summary>
+	/// Records a sample for a custom statistic. Statistics are aggregated per day and shown in the
+	/// GD-Sync dashboard. Available on the Core plan and above.
+	/// </summary>
+	/// <param name="statistic">The name, up to 32 characters: letters, digits, "_", "." and "-".</param>
+	/// <param name="value">The sampled value.</param>
+	/// <param name="bucket">Optional label to split the statistic by, such as a level or character name.</param>
+	public static void StatisticRecord(string statistic, double value, string bucket = "")
+	{
+		GDSYNC.Call("statistic_record", statistic, value, bucket);
+	}
+
+	/// <summary>
+	/// Sends any pending statistics immediately instead of waiting for the next batch.
+	/// </summary>
+	public static void StatisticFlush()
+	{
+		GDSYNC.Call("statistic_flush");
+	}
+	#endregion
+
 	// Player functions ------------------------------------------------------------
 	// *****************************************************************************
 	// -----------------------------------------------------------------------------
@@ -1417,6 +1666,19 @@ public partial class GDSync : Node
 	public static Variant GetPlayerData(int clientId, string key, Variant defaultValue = default)
 	{
 		return GDSYNC.Call("player_get_data", clientId, key, defaultValue);
+	}
+
+	/// <summary>
+	/// Returns whether a specific client has player data stored under the given key.
+	/// If you want to check your own data you can input your own id.
+	/// You can get your own id using <see cref="GetClientID"/>.
+	/// </summary>
+	/// <param name="clientId">The Client ID of which client you would like to check the data from.</param>
+	/// <param name="key">The key of the player data.</param>
+	/// <returns>True if the client has data stored under the key.</returns>
+	public static bool HasPlayerData(int clientId, string key)
+	{
+		return (bool)GDSYNC.Call("player_has_data", clientId, key);
 	}
 
 	/// <summary>
@@ -1727,6 +1989,15 @@ public partial class GDSync : Node
 	}
 
 	/// <summary>
+	/// Returns the current account's pending party invitations.
+	/// </summary>
+	public static async Task<Dictionary> GetPartyInvitations()
+	{
+		var result = await CallAwaited("account_get_party_invitations", new Array());
+		return (Dictionary)result[0];
+	}
+
+	/// <summary>
 	/// Store a dictionary/document of data on the currently logged-in account using GD-Sync cloud storage. The document
 	/// will be stored on the specified location. If the collections specified in the path don't already
 	/// exist, they are automatically created. Documents may also be nested in other documents.
@@ -1941,6 +2212,7 @@ public partial class GDSync : Node
 		INVALID_PUBLIC_KEY,
 		TIMEOUT,
 		LOCAL_PORT_ERROR,
+		WEB_LOCAL_UNSUPPORTED,
 	}
 
 	public enum LOBBY_CREATION_ERROR
@@ -1953,6 +2225,10 @@ public partial class GDSync : Node
 		DATA_TOO_LARGE,
 		ON_COOLDOWN,
 		LOCAL_PORT_ERROR,
+		NOT_PARTY_LEADER,
+		PARTY_MEMBER_IN_LOBBY,
+		PARTY_BUSY,
+		PLAYER_LIMIT_BELOW_PARTY_SIZE,
 	}
 
 	public enum LOBBY_JOIN_ERROR
@@ -1962,6 +2238,10 @@ public partial class GDSync : Node
 		LOBBY_IS_FULL,
 		INCORRECT_PASSWORD,
 		DUPLICATE_USERNAME,
+		BANNED,
+		NOT_PARTY_LEADER,
+		PARTY_MEMBER_IN_LOBBY,
+		PARTY_BUSY,
 	}
 
 	public enum LOBBY_NAME_CHANGE_ERROR
@@ -1988,6 +2268,73 @@ public partial class GDSync : Node
 		JOINING,
 	}
 
+	public enum STATISTIC_ERROR
+	{
+		INVALID_NAME,
+		INVALID_VALUE,
+		NOT_AVAILABLE_ON_PLAN,
+		LIMIT_REACHED,
+		RATE_LIMITED,
+	}
+
+	public enum PARTY_ERROR
+	{
+		PARTY_DOES_NOT_EXIST,
+		PARTY_IS_FULL,
+		PARTY_IS_CLOSED,
+		PARTY_IS_BUSY,
+		ALREADY_IN_PARTY,
+		NOT_IN_PARTY,
+		NOT_LEADER,
+		INVALID_REQUEST,
+		SWITCH_FAILED,
+		UNSUPPORTED_LOCAL,
+	}
+
+	public enum PARTY_LEAVE_REASON
+	{
+		LEFT,
+		KICKED,
+		DISBANDED,
+		DISCONNECTED,
+	}
+
+	public enum ACCOUNT_CREATE_WITH_STEAM_RESPONSE_CODE
+	{
+		SUCCESS,
+		NO_RESPONSE_FROM_SERVER,
+		DATA_CAP_REACHED,
+		RATE_LIMIT_EXCEEDED,
+		NO_DATABASE,
+		STORAGE_FULL,
+		STEAM_ERROR,
+		ACCOUNT_ALREADY_EXISTS,
+		INVALID_USERNAME,
+		USERNAME_ALREADY_EXISTS,
+		USERNAME_TOO_SHORT,
+		USERNAME_TOO_LONG,
+		BANNED,
+	}
+
+	public enum NOTIFICATION_TYPE
+	{
+		LOGIN_ELSEWHERE,
+		PARTY_INVITE,
+		LOBBY_INVITE,
+		FRIEND_REQUEST,
+		FRIEND_ACCEPTED,
+	}
+
+	public enum ACCOUNT_GET_PARTY_INVITATIONS_RESPONSE_CODE
+	{
+		SUCCESS,
+		NO_RESPONSE_FROM_SERVER,
+		DATA_CAP_REACHED,
+		RATE_LIMIT_EXCEEDED,
+		NO_DATABASE,
+		NOT_LOGGED_IN,
+	}
+
 	public enum MATCHMAKING_ERROR
 	{
 		INVALID_REQUEST,
@@ -1996,6 +2343,8 @@ public partial class GDSync : Node
 		TIMEOUT,
 		UNSUPPORTED_LOCAL,
 		JOIN_FAILED,
+		NOT_PARTY_LEADER,
+		PARTY_BUSY,
 	}
 
 	public enum LOBBY_SWITCH_ERROR
@@ -2012,6 +2361,7 @@ public partial class GDSync : Node
 		ANYONE,
 		HOST,
 		CLIENT,
+		OWNER,
 	}
 
 	public enum NODE_REPLICATION_SETTINGS
@@ -2107,6 +2457,7 @@ public partial class GDSync : Node
 		NOT_VERIFIED,
 		EXPIRED_SESSION,
 		BANNED,
+		STEAM_ONLY_ACCOUNT,
 	}
 
 	public enum LOGOUT_RESPONSE_CODE
